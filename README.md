@@ -64,7 +64,13 @@ history), **Library** (what is saved, with delete), and **Settings**.
   versions along with near-duplicate titles. N is adjustable in the UI, with no
   upper limit.
 - Playlist **Download all**: downloads every track in a loaded playlist the
-  same way, tagged with the metadata Spotify has for each track.
+  same way, tagged with the metadata Spotify has for each track. For complete
+  playlist listings, **Download all + M3U** also writes a UTF-8 playlist to
+  `Playlists/<name> [<Spotify ID>].m3u` in the music library, in the original
+  order, including tracks already present. The paths are relative to the
+  playlist file. If some downloads fail, a `.partial.m3u` is written instead
+  (provided at least one track is available), leaving an existing full playlist
+  untouched. The queue runs on the server once metadata preparation finishes.
 - Singles vs album tracks: downloading one track saves it as a standalone
   single (`Artist/Title.<ext>`, no album tag) by default, so music servers list
   it as a song you can find by name instead of nesting it inside a one-track
