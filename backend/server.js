@@ -3,6 +3,8 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
+const { exportPlaylist, createCompletionTracker } = require("./playlist-export");
+const playlistCompletion = createCompletionTracker();
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
 const ffmpegPath = require("ffmpeg-static");
@@ -12,6 +14,8 @@ const app = express();
 // below, and GET /api/settings returns the saved Spotify secret and
 // ListenBrainz token. With Access-Control-Allow-Origin: * and no auth, any
 // page in any tab could read those off a known host and port.
+// Large playlists can exceed the normal 100 KB JSON request limit.
+app.use("/api/playlist/download", express.json({ limit: "2mb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "..", "frontend")));
 
@@ -683,6 +687,7 @@ function finishActivity(record, status, extra = {}) {
   record.status = status;
   record.finishedAt = Date.now();
   Object.assign(record, extra);
+  playlistCompletion.finish(record);
 }
 
 app.get("/api/activity", (req, res) => {
@@ -938,18 +943,19 @@ function pumpQueue() {
     const { job, record, key } = pending.shift();
     activeJobs++;
     runDownloadJob(job, record)
-      .catch(err => console.error("Download job crashed:", err))
+      .catch(err => {
+        console.error("Download job crashed:", err);
+        finishActivity(record, "failed", { error: downloadErrorText(err) });
+      })
       .finally(() => { inFlight.delete(key); activeJobs--; pumpQueue(); });
   }
 }
 
-app.post("/api/download", (req, res) => {
-  const { query, title, artist, album, year, genre, trackNumber, coverArtUrl, partOfAlbum } = req.body || {};
-  if (typeof query !== "string" || !query.trim()) {
-    return res.status(400).json({ error: "query is required" });
-  }
+function parseDownload(body) {
+  const { query, title, artist, album, year, genre, trackNumber, coverArtUrl, partOfAlbum } = body || {};
+  if (typeof query !== "string" || !query.trim()) throw new Error("query is required");
   if (typeof title !== "string" || !title.trim() || typeof artist !== "string" || !artist.trim()) {
-    return res.status(400).json({ error: "title and artist are required" });
+    throw new Error("title and artist are required");
   }
 
   // "Download album" always files as an album; the setting governs one-offs.
@@ -964,11 +970,51 @@ app.post("/api/download", (req, res) => {
     tags.trackNumber = String(trackNum);
   }
 
-  const { record, duplicate } = enqueueDownload({
-    query, tags, coverArtUrl,
-    trackNumber: asAlbumTrack ? trackNumber : null,
-  });
+  return { query, tags, coverArtUrl, trackNumber: asAlbumTrack ? trackNumber : null };
+}
+
+app.post("/api/download", (req, res) => {
+  let job;
+  try { job = parseDownload(req.body); }
+  catch (err) { return res.status(400).json({ error: err.message }); }
+  const { record, duplicate } = enqueueDownload(job);
   res.json({ ok: true, queued: !duplicate, duplicate, id: record.id, position: pending.length });
+});
+
+const activePlaylistExports = new Set();
+app.post("/api/playlist/download", (req, res) => {
+  const { id, name, tracks } = req.body || {};
+  if (typeof id !== "string" || !/^[A-Za-z0-9]{1,64}$/.test(id) ||
+      typeof name !== "string" || !Array.isArray(tracks) || !tracks.length || tracks.length > 2000) {
+    return res.status(400).json({ error: "Invalid playlist or track count (1–2000)" });
+  }
+  if (activePlaylistExports.has(id)) return res.status(409).json({ error: "Playlist export already running" });
+  let jobs;
+  try { jobs = tracks.map(parseDownload); }
+  catch (err) { return res.status(400).json({ error: err.message }); }
+  activePlaylistExports.add(id);
+  const exportRecord = addActivity({ title: name, artist: "M3U playlist export" });
+  exportRecord.status = "downloading";
+  exportRecord.startedAt = Date.now();
+  // Promise.all retains the playlist order even when jobs finish out of order.
+  // Duplicate queued tracks share a record but still occupy their own positions.
+  Promise.resolve().then(() => Promise.all(jobs.map(job => {
+    const { record } = enqueueDownload(job);
+    return playlistCompletion.wait(record);
+  }))).then(records => {
+    const result = exportPlaylist(SAVE_DIR, { name, id, records });
+    finishActivity(exportRecord, result.missing ? "failed" : "completed", {
+      filename: result.filename,
+      ...(result.missing ? { error: `${result.missing} track(s) missing; partial playlist saved` } : {}),
+    });
+  }).catch(err => {
+    finishActivity(exportRecord, "failed", { error: err.message || String(err) });
+  }).finally(() => {
+    // Long queues may have evicted the export record from the Activity history.
+    activity = [exportRecord, ...activity.filter(item => item !== exportRecord)].slice(0, MAX_ACTIVITY);
+    activePlaylistExports.delete(id);
+  });
+  res.json({ ok: true, count: jobs.length, id: exportRecord.id });
 });
 
 // Retried once: YouTube downloads fail transiently often enough to warrant it.
@@ -1037,7 +1083,7 @@ async function attemptDownload(job, record) {
   const existing = findExistingDownload(destDir, baseName);
   if (existing) {
     console.log(`Skipped (already have it): ${existing}`);
-    finishActivity(record, "skipped", { filename: existing });
+    finishActivity(record, "skipped", { filename: existing, libraryPath: relKey(path.join(destDir, existing)) });
     return;
   }
 
@@ -1101,7 +1147,7 @@ async function attemptDownload(job, record) {
     const landedMeanwhile = findExistingDownload(destDir, baseName);
     if (landedMeanwhile) {
       console.log(`Skipped (saved by another job while downloading): ${landedMeanwhile}`);
-      finishActivity(record, "skipped", { filename: landedMeanwhile });
+      finishActivity(record, "skipped", { filename: landedMeanwhile, libraryPath: relKey(path.join(destDir, landedMeanwhile)) });
       return;
     }
     const destPath = path.join(destDir, `${baseName}.${format}`);
@@ -1120,7 +1166,7 @@ async function attemptDownload(job, record) {
     }
 
     console.log(`Saved: ${relKey(destPath)}`);
-    finishActivity(record, "completed", { filename: path.basename(destPath) });
+    finishActivity(record, "completed", { filename: path.basename(destPath), libraryPath: relKey(destPath) });
   } finally {
     cleanup();
   }

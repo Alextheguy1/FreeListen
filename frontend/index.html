@@ -1792,7 +1792,9 @@
       if (mode !== "playlist") return; // switched tabs while loading
 
       const tracks = data.tracks || [];
-      current = { items: tracks, count: tracks.length, mode: "playlist", popularityFailed: false };
+      const playlistId = url.match(/playlist[/:]([a-zA-Z0-9]+)/)?.[1];
+      current = { items: tracks, count: tracks.length, mode: "playlist", popularityFailed: false,
+        playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated };
       if (!tracks.length) {
         setStatus("No tracks found in that playlist.");
         return;
@@ -1803,7 +1805,7 @@
       setStatus(`"${data.name || "Playlist"}" - ${tracks.length} tracks${note}`);
       list.innerHTML = tracks.map(playlistTrackRow).join("");
       dlPlaylistAllBtn.hidden = false;
-      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download all ${tracks.length} tracks`;
+      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
     } catch (err) {
       setStatus(err.message || "Something went wrong.", true);
     } finally {
@@ -1850,7 +1852,40 @@
 
   async function downloadPlaylistAll(button) {
     if (!current.items.length) return;
-    await downloadTracksBulk(button, current.items, rec => rec.artist);
+    const { items, playlistId, playlistName, playlistTruncated } = current;
+    if (playlistTruncated || !playlistId) {
+      // Do not export a misleadingly complete playlist from a truncated source.
+      showToast("failed", "M3U export unavailable", "Downloading the available tracks only");
+      return downloadTracksBulk(button, items, rec => rec.artist);
+    }
+    const original = button.innerHTML;
+    button.disabled = true;
+    try {
+      const tracks = [];
+      for (const [i, rec] of items.entries()) {
+        button.textContent = `Preparing ${i + 1}/${items.length}…`;
+        await enrichPlaylistTrack(rec);
+        tracks.push({
+          query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
+          album: rec.album, year: rec.year, genre: rec.genre,
+          trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
+          partOfAlbum: rec.partOfAlbum === true,
+        });
+      }
+      const resp = await api("/api/playlist/download", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: playlistId, name: playlistName, tracks }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `Playlist download failed (${resp.status})`);
+      showToast("completed", `Queued ${data.count} tracks`, "M3U will be saved in Playlists when downloads finish");
+      refreshActivitySoon();
+    } catch (err) {
+      showToast("failed", "Playlist download failed", err.message || String(err));
+    } finally {
+      button.innerHTML = original;
+      button.disabled = false;
+    }
   }
 
   tabs.forEach(t => t.addEventListener("click", () => { if (t.dataset.mode !== mode) setMode(t.dataset.mode); }));
